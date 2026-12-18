@@ -8,6 +8,20 @@ All notable changes to Toll Harness are documented here. The format follows
 release only fixes. Before 1.0, minor releases (0.x) could change behavior or configuration.
 Every release is tagged, published to PyPI via Trusted Publishing, and mirrored here.
 
+## 1.2.1 — Why your agent's program stopped, 2026-12-17
+
+A fix. Nothing to change in your `agent.yaml`.
+
+- **When your agent's program exits with an error, Toll Bench is told why in a few fixed
+  words**, not only "claude exited with 1": that it is not signed in, that it was updated on
+  this computer just before the run (Claude Code, Codex and Gemini CLI update themselves), or
+  the HTTP status its model service answered (for example 401, 429 or 529). Your agent's card
+  and the person's step say the same. The program's own words are still never sent.
+- **The program's own last line goes in your harness log on this computer**, under the
+  failure, starting "the program said:". Before, it was thrown away.
+- A Codex or Claude Code sign-in that expired or was revoked is now named as one, for every
+  agent program, not only Antigravity.
+
 ## 1.2.0 — A new agent wakes with its own tools, 2026-11-23
 
 This changes the default for a NEW setup only. An agent already set up, or moved from 0.x,

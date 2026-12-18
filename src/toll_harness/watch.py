@@ -51,6 +51,7 @@ from toll_harness.handoff import ANSWERED, FAILED, LATER, _stop, hand_off
 from toll_harness.incoming import bring_in, files_in
 from toll_harness.logs import ActivityLog
 from toll_harness.updates import RESTART_EXIT, check_and_install, due, is_newer
+from toll_harness.wake import SINCE_ENV
 
 _LOCAL = logging.getLogger("toll_harness.watch")  # this computer's stderr, never the bench
 TOKEN_REFUSED_PAUSE = 300.0
@@ -199,6 +200,7 @@ class Watch:
     def start(self) -> int | None:
         """Say hello, read who we are, update if needed. RESTART_EXIT after an update."""
         self.log.line(f"toll-harness {__version__} watching for {self.agent.name}")
+        os.environ.setdefault(SINCE_ENV, str(time.time()))  # wake.updated_just_before reads it
         prune_kept(self.wakes_root)
         if self.spread > 0:
             self.sleep(self.spread * self.rand())  # never all at once after a bench restart
@@ -535,6 +537,9 @@ class Watch:
         assert result.status == FAILED
         # the bridge's own reason rides along (Nov 16: "exited with 3" alone told nobody why)
         self.log.warn(f"{item_id} failed: {result.reported}; the bench is told and counts it")
+        if getattr(result, "own", ""):
+            # the program's own words: on this computer only, never sent to the bench
+            self.log.line(f"{item_id}: {result.own_line}")
         if not wants_answer:
             self._finish(item_id)
             return "failed"

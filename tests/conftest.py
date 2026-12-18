@@ -35,6 +35,13 @@ AGENT_SCRIPT = textwrap.dedent("""
 """)
 
 
+@pytest.fixture(autouse=True)
+def _no_watch_start(monkeypatch):
+    """A watch started in one test sets TOLL_HARNESS_SINCE in this process; no test inherits it
+    (wake.updated_just_before reads it)."""
+    monkeypatch.delenv("TOLL_HARNESS_SINCE", raising=False)
+
+
 @pytest.fixture
 def bench():
     fake = FakeBench().start()

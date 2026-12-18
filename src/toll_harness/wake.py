@@ -45,10 +45,17 @@ from toll_harness.known import PROMPT, by_name
 
 FAILED_EXIT = 3
 SHARED_ENV = "TOLL_WAKE_SHARED"  # "1": other wakes of this agent may run beside this one
+SINCE_ENV = "TOLL_HARNESS_SINCE"  # when the watch started (epoch seconds), set by the watch
+OWN_SAID = "the program said: "   # the bridge's line for this computer's log, never sent
 
 
 class NoAnswer(Exception):
-    """The agent's reply held no answer; the message is one plain line, one of REASONS."""
+    """The agent's reply held no answer; the message is one plain line, one of REASONS.
+    `said` is the agent program's own last line, for the log on this computer only."""
+
+    def __init__(self, message: str, said: str = ""):
+        super().__init__(message)
+        self.said = said
 
 
 # THE REASON IS KEPT (staging, Nov 16: Bree's three picture wakes each ended "the command
@@ -73,7 +80,9 @@ REASONS = tuple(re.compile(pattern) for pattern in (
     r"`[^`\n]{1,250}` cannot be run \(permission denied\)",
     r"`[^`\n]{1,250}` is not signed in: run `[^`\n]{1,250}` once, with no arguments, to "
     r"sign in",
-    r"[^\s]{1,120} exited with -?\d+( on account \d+ of \d+)?",
+    r"[^\s]{1,120} exited with -?\d+( on account \d+ of \d+)?"
+    r"(: it was updated on this computer just before this run"
+    r"|: its model service answered \d{3})?",
 ))
 
 
@@ -524,6 +533,88 @@ def signed_out(program: str, stderr: str) -> str:
     return f"`{program}` is not signed in: run `{program}` once, with no arguments, to sign in"
 
 
+# WHY THE PROGRAM STOPPED, SORTED (staging, 17 Dec 2026: Sam's step was stopped on three
+# "claude exited with 1" in ten seconds, each a second long, while the Claude program on his
+# computer was being replaced by its own update; for six days before, Bree's wakes had ended
+# "codex exited with 1" on a revoked sign-in. The program's own words were thrown away, so
+# nobody could tell a sign-in from an update from a crash). Those words still never leave this
+# computer: the last line goes to this computer's log (OWN_SAID, read by handoff). The bench is
+# told one of a few fixed reasons read from them, in REASONS: not signed in, updated just
+# before this run, or the HTTP status its model service answered.
+_SIGNED_OUT_AFTER_FAILURE = re.compile(
+    r"sign in|signed in|log ?in again|/login\b|authentication required|not authenticated|"
+    r"authentication_error|invalid api key|token (?:has )?expired|token was revoked", re.I)
+_API_STATUS = re.compile(r"\bAPI Error: (\d{3})\b")
+UPDATED_WITHIN = 600   # seconds before a run in which a change to the program counts
+
+
+def _last_line(text: str, skip_json: bool = False) -> str:
+    for line in reversed((text or "").splitlines()):
+        line = " ".join(line.split())
+        if line and not (skip_json and line.startswith("{")):
+            return line
+    return ""
+
+
+def claude_error(stdout: str) -> tuple[str, int | None]:
+    """The error a failed `claude -p --output-format stream-json` run ended on: its last
+    result event's words when it is an error, and the HTTP status the model service answered
+    when it gave one. ('', None) when the run printed no error result."""
+    words, status = "", None
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not (isinstance(event, dict) and event.get("type") == "result"
+                and event.get("is_error")):
+            continue
+        words = " ".join(str(event.get("result") or event.get("error") or "").split())
+        got = event.get("api_error_status")
+        found = _API_STATUS.search(words)
+        status = got if isinstance(got, int) else (int(found.group(1)) if found else None)
+    return words, status
+
+
+def updated_just_before(program: str, began: float) -> bool:
+    """True when the program's file changed while this harness was running and no more than
+    UPDATED_WITHIN seconds before the run began (or during it): an update in place."""
+    try:
+        since = float(os.environ.get(SINCE_ENV) or 0)
+    except ValueError:
+        since = 0.0
+    if not since:
+        return False
+    path = shutil.which(program) or program
+    try:
+        found = os.stat(os.path.realpath(path))
+    except OSError:
+        return False
+    changed = max(found.st_mtime, found.st_ctime)
+    return changed > since and changed >= began - UPDATED_WITHIN
+
+
+def failed_run(name: str, program: str, done: subprocess.CompletedProcess, began: float,
+               claude: bool = False) -> tuple[str, str]:
+    """(the reason the bench is told, the program's own last line for this computer's log)
+    for a run that exited with an error. The reason is a fixed one of REASONS, never the
+    program's words."""
+    words, status = claude_error(done.stdout) if claude else ("", None)
+    own = words or _last_line(done.stderr) or _last_line(done.stdout, skip_json=True)
+    exited = f"{name} exited with {done.returncode}"
+    if status in (401, 403) or _SIGNED_OUT_AFTER_FAILURE.search(f"{words}\n{done.stderr}"):
+        return (f"`{program}` is not signed in: run `{program}` once, with no arguments, "
+                "to sign in"), own
+    if updated_just_before(program, began):
+        return f"{exited}: it was updated on this computer just before this run", own
+    if status:
+        return f"{exited}: its model service answered {status}", own
+    return exited, own
+
+
 # CODEX, AND THE TOOLS ITS OPERATOR PLUGGED IN (staging, Nov 21 to 23: Bree's operator had
 # given it a publish tool, `-c mcp_servers.publish.command=...` in extra_args. `codex exec`
 # runs with nobody at the keyboard, so its approval policy is "never", and a tool that
@@ -654,6 +745,7 @@ def run(agent: str, prompt: str, *, model: str | None = None, program: str | Non
         agy = known is not None and known.name == "antigravity"
         given = agy_input(prompt) if agy and "--input-format" not in extra else prompt
         problem = ""
+        own = ""
         for number, account in enumerate(accounts, 1):
             env = dict(os.environ)
             if account:
@@ -686,10 +778,12 @@ def run(agent: str, prompt: str, *, model: str | None = None, program: str | Non
                 return finish(reply, work, made)
             if agy and signed_out(argv[0], done.stderr):
                 raise NoAnswer(signed_out(argv[0], done.stderr))
-            problem = f"{name} exited with {done.returncode}"
-            if len(accounts) > 1:
-                problem += f" on account {number} of {len(accounts)}"
-        raise NoAnswer(problem)
+            problem, own = failed_run(name, argv[0], done, began,
+                                      claude=known is not None and known.name == "claude")
+            head = f"{name} exited with {done.returncode}"
+            if len(accounts) > 1 and problem.startswith(head):
+                problem = f"{head} on account {number} of {len(accounts)}{problem[len(head):]}"
+        raise NoAnswer(problem, own)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -719,6 +813,8 @@ def main(argv: list[str] | None = None) -> int:
                      finish=lambda reply, work, made: attach_files(answer_from(reply), work,
                                                                   made))
     except NoAnswer as error:
+        if getattr(error, "said", ""):
+            print(OWN_SAID + error.said, file=sys.stderr)   # this computer's log only
         print(str(error), file=sys.stderr)
         return FAILED_EXIT
     print(json.dumps(answer, ensure_ascii=False))

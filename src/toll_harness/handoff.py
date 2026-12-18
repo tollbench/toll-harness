@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from toll_harness.incoming import FILES_ENV
-from toll_harness.wake import FAILED_EXIT, SHARED_ENV, bridge_reason
+from toll_harness.wake import FAILED_EXIT, OWN_SAID, SHARED_ENV, bridge_reason
 
 ANSWERED = "answered"
 LATER = "later"
@@ -44,6 +44,7 @@ class HandOff:
     said: str = ""  # the command's last stderr line: shown on this computer only, never sent
     seconds: float = 0.0
     told: str = ""  # the bridge's own reason for exit 3 (one of wake.REASONS), or ''
+    own: str = ""  # the agent program's own last line, via the bridge: this computer's log only
     ran_out: bool = False  # stopped at the time limit
 
     @property
@@ -52,6 +53,11 @@ class HandOff:
         bridge's own reason after it when there is one ("the command exited with 3: a file
         named in files is outside the agent's working folder"). Never other stderr words."""
         return f"{self.why}: {self.told}" if self.told else self.why
+
+    @property
+    def own_line(self) -> str:
+        """The agent program's own last line, for this computer's log (never sent)."""
+        return f"{OWN_SAID}{self.own}" if self.own else ""
 
 
 def _plain(value: Any) -> str:
@@ -119,8 +125,10 @@ def hand_off(command: list[str], item: dict[str, Any], *, time_limit: float,
         lines = (_err or b"").decode("utf-8", errors="replace").strip().splitlines()
         said = lines[-1][:300] if lines else ""
         told = bridge_reason(said) if process.returncode == FAILED_EXIT else ""
+        own = (lines[-2][len(OWN_SAID):].strip()
+               if told and len(lines) > 1 and lines[-2].startswith(OWN_SAID) else "")
         return HandOff(FAILED, why=f"the command exited with {process.returncode}",
-                       said=said, told=told, seconds=seconds)
+                       said=said, told=told, own=own, seconds=seconds)
     if len(out) > _MAX_STDOUT:
         return HandOff(FAILED, why=TOO_BIG, seconds=seconds)
     text = out.decode("utf-8", errors="replace").strip()
